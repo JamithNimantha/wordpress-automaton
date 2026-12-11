@@ -1,108 +1,83 @@
-# WordPress Comment Deletion Automaton
+# WordPress comment deletion automaton
 
-A high-performance Python script for bulk deletion of pending comments in WordPress sites using the WordPress REST API.
+A Python script that permanently deletes every pending (held for moderation) comment on a WordPress site through the REST API.
 
-Read - https://github.com/JamithNimantha/wordpress-automaton
+It is meant for clearing a backlog that is too big to handle from the admin screen. I wrote about building it here: [How I automated bulk deletion of pending WordPress comments](https://jamith.com/writing/how-i-automated-bulk-deletion-of-pending-wordpress-comments/).
 
-## Features
+## What it does
 
-- **Parallel Processing**: Efficiently deletes comments using multi-threading
-- **Adaptive Performance**: Automatically optimizes thread count based on system resources
-- **Connection Pooling**: Reuses HTTP connections for better performance
-- **Progress Tracking**: Real-time progress bars for batch operations
-- **Error Handling**: Built-in retry mechanism with exponential backoff
-- **Session Management**: Maintains persistent sessions for better efficiency
+- Fetches pending comments 100 at a time from `/wp-json/wp/v2/comments?status=hold`.
+- Deletes them in parallel with a thread pool.
+- Deletes with `force=true`, so comments skip the trash and are gone for good.
+- Retries failed requests (HTTP 429, 500, 502, 503, 504) up to 3 times with backoff.
+- Shows a progress bar per page and prints a summary of deleted and failed comments at the end.
+- Keeps going until a fetch of the first page returns no pending comments.
 
-## Prerequisites
+It only touches comments with the `hold` status. Approved, spam and trashed comments are left alone.
 
-- Python 3.9 or higher
-- WordPress site with REST API enabled
-- Admin credentials with comment deletion permissions
+## Requirements
 
-## Installation
+- Python 3.9 or newer (`python-dotenv` 1.1 needs 3.9)
+- A WordPress site with the REST API enabled
+- A user who can moderate comments. WordPress core accepts HTTP Basic auth with an [application password](https://make.wordpress.org/core/2020/11/05/application-passwords-integration-guide/) (WordPress 5.6+). Your normal login password will not work unless a plugin enables Basic auth.
 
-1. Clone the repository:
+## Setup
+
 ```bash
-git clone https://github.com/yourusername/wordpress-automaton.git
+git clone https://github.com/JamithNimantha/wordpress-automaton.git
 cd wordpress-automaton
-```
-
-2. Create a virtual environment and activate it:
-```bash
-python -m venv .venv
-source .venv/bin/activate  # On Windows, use `.venv\Scripts\activate`
-```
-
-3. Install dependencies:
-```bash
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
 ## Configuration
 
-1. Create a `.env` file in the project root with your WordPress credentials:
+The script reads three variables from the environment or from a `.env` file in the project folder:
+
 ```env
-WP_SITE_URL=https://your-wordpress-site.com
-WP_ADMIN_USER=your-admin-username
-WP_ADMIN_PASS=your-admin-password
+WP_SITE_URL=https://example.com
+WP_ADMIN_USER=your-username
+WP_ADMIN_PASS=xxxx xxxx xxxx xxxx xxxx xxxx
 ```
+
+| Variable | What it is |
+| --- | --- |
+| `WP_SITE_URL` | Site root, without `/wp-json`. A trailing slash is fine. |
+| `WP_ADMIN_USER` | WordPress username. |
+| `WP_ADMIN_PASS` | Application password for that user. |
+
+If any of them is missing, the script prints a message and exits. Keep `.env` out of version control.
 
 ## Usage
 
-Run the script:
 ```bash
 python comment-delete.py
 ```
 
-### Progress Tracking
+Output looks like this:
+
 ```
+Starting comment deletion process...
 Processing page 1: 100%|██████████| 100/100 [01:10<00:00,  1.41it/s]
 Processing page 2: 100%|██████████| 100/100 [01:07<00:00,  1.48it/s]
-Processing page 3: 100%|██████████| 100/100 [01:35<00:00,  1.05it/s]
-Processing page 4:  43%|████▎     | 43/100 [00:29<00:42,  1.35it/s]
+
+Deletion Process Complete
+Total comments successfully processed: 200
+Total failed deletions: 0
 ```
 
-The script will:
-1. Connect to your WordPress site
-2. Fetch pending comments in batches
-3. Delete comments in parallel using optimized threading
-4. Show progress with real-time progress bars
-5. Provide a summary of successful and failed deletions
+There is no dry run and no confirmation prompt. Take a backup first if you care about any held comment.
 
-## Performance Features
+## How it works
 
-- **Adaptive Threading**: Automatically calculates optimal thread count based on CPU cores and workload
-- **Connection Pooling**: Reuses HTTP connections to reduce overhead
-- **Batch Processing**: Processes comments in optimized chunks
-- **Automatic Retries**: Handles transient network issues with exponential backoff
-- **Progress Tracking**: Visual feedback on deletion progress
+`WordPressAPI` wraps a `requests.Session` with a connection pool of 100 and a `urllib3` retry policy. For each page of up to 100 held comments, the script picks a thread count from `os.cpu_count()` (between 10 and 50, never more than the number of comments), splits the page into chunks of that size, and hands each chunk to a `ThreadPoolExecutor`. A delete counts as a success on HTTP 200 or 410.
 
-## Error Handling
+## Known limitations
 
-The script includes robust error handling:
-- Automatic retry for network-related issues
-- Exponential backoff for rate limiting
-- Detailed error reporting for failed deletions
-- Session management for connection stability
-
-## Requirements
-
-```
-requests~=2.32.3
-python-dotenv~=1.1.0
-tqdm~=4.66.1
-```
-
-## Security Notes
-
-- Store your `.env` file securely and never commit it to version control
-- Use a dedicated WordPress admin account with minimum required permissions
-- Consider using application passwords if supported by your WordPress installation
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
+- Pagination moves forward while comments are being deleted, so later pages skip some comments. The script makes up for it by going back to page 1 when a page comes back empty, so it gets there, just with extra passes.
+- A failed fetch is treated the same as an empty page. If the first fetch fails (wrong URL or bad credentials), you get "No pending comments found." after the error message.
+- Past the last page, WordPress returns an error, so you will see an "Error fetching comments" line before each restart from page 1.
+- Each chunk is processed one comment at a time in its own thread, so real concurrency is the number of chunks per page (on most machines only a few), not the thread count.
+- If a whole batch raises an exception, the error handler refers to an undefined `chunk` variable and the script will crash instead of counting the failures.
+- There are no tests.
